@@ -174,6 +174,7 @@ pre{background:var(--navy);color:#e9e3c9;font-family:Consolas,monospace;font-siz
         <label class="one th" data-en="Threshold">門檻</label><div class="one th"><input type="range" id="upTh" min="0" max="1023" value="300"><span id="upThVal"></span></div>
         <label class="one" data-en="Action">執行</label><label class="one chk"><input type="checkbox" id="upLed" checked> <span data-en='Drive the LED on pin <span id="upLedPin"></span>'>控制 <span id="upLedPin"></span> 號腳 LED</span></label>
         <label class="one" data-en="Alarm">警報</label><label class="one chk"><input type="checkbox" id="upBuz" checked> <span data-en='Beep the buzzer on pin <span id="upBuzPin"></span> during drills'>演練時 <span id="upBuzPin"></span> 號腳蜂鳴器嗶嗶叫</span></label>
+        <label class="one" data-en="Parts">零件</label><label class="one chk"><input type="checkbox" id="upExtra"> <span data-en='New parts wired (button <span class="pBtn2"></span>, switch <span class="pSw"></span>, knob <span class="pKnob"></span>)'>有接新零件（按鈕 <span class="pBtn2"></span>、開關 <span class="pSw"></span>、旋鈕 <span class="pKnob"></span>）</span></label>
         <label class="one" data-en="Load">負載</label><label class="one chk"><input type="checkbox" id="upRelay" checked> <span data-en='Relay + fan on pin <span id="upRelayPin"></span>'><span id="upRelayPin"></span> 號腳繼電器＋風扇</span> <select id="upRelayLv"><option value="1" data-en="active HIGH">高電位觸發</option><option value="0" data-en="active LOW">低電位觸發</option></select></label>
         <label class="one" data-en="Solar">太陽能</label><label class="one chk"><input type="checkbox" id="upSolar"> <span data-en='Solar panel on <span id="upSolarPin"></span> (three 10 kΩ divider)'>有接太陽能板（<span id="upSolarPin"></span>，三顆 10kΩ 分壓）</span></label>
         <label data-en="Channel">頻道</label><input type="text" id="upRoom" maxlength="24" value="class">
@@ -958,18 +959,20 @@ function drPress() {
 }
 
 // ---------- 警報應變：戰情室每秒發 alarm/state，學生在這裡自己接任務，再用 Arduino 完成對應動作 ----------
-// 任務：[代號, 名稱, 動作, 完成後 LED 與負載（1 = 啟動、0 = 卸載）, 英文名稱]
+// 任務：[代號, 名稱, 有接新零件時的動作, 完成後 LED 與負載（1 = 啟動、0 = 卸載）, 英文名稱, 沒接新零件時的動作（和 11/27 相同）]
 // 名稱（中文）會送到戰情室，英文名稱只在 ?lang=en 時顯示；代號與名稱不要改，戰情室和手機頁靠它們對照
-// 動作：press 按一下、hold 按住 3 秒、shade 遮光 3 秒、
+// 動作：press 按一下、hold 按住 3 秒、shade 遮光 3 秒、solar 遮太陽能板（沒勾太陽能就遮光敏）、
 //       seq 依程序（先按第一顆、5 秒內再按第二顆）、toggle 撥動開關換位置、knob 可變電阻轉到目標區間停 2 秒
 const ALM_TASKS = {
-  trip:    [['standby', '啟動備援主機 CH-2', 'seq', 1, 'Start backup chiller CH-2'], ['shed', '關閉本棟非必要空調', 'toggle', 0, 'Turn off non-essential AC']],
-  outage:  [['shed', '卸載非必要負載', 'toggle', 0, 'Shed non-essential loads'], ['ess', '確認儲能接手供電', 'hold', 1, 'Confirm battery storage takes over']],
-  offline: [['manual', '現場人工量測（光敏代班）', 'shade', 1, 'Manual on-site reading'], ['reboot', '重新啟動感測節點', 'seq', 1, 'Restart the sensor node']],
-  cloud:   [['ess', '儲能放電補位', 'knob', 1, 'Discharge battery storage'], ['confirm', '回報本棟雲遮程度', 'solar', 1, 'Report cloud cover']],
-  heat:    [['setpoint', '空調溫度調高 1°C', 'knob', 0, 'Raise AC setpoint 1 °C'], ['precool', '提前預冷', 'hold', 1, 'Pre-cool early']],
-  event:   [['light', '關閉走廊照明', 'toggle', 0, 'Turn off corridor lights'], ['shift', '錯開空調啟動', 'seq', 1, 'Stagger AC start-up']],
+  trip:    [['standby', '啟動備援主機 CH-2', 'seq', 1, 'Start backup chiller CH-2', 'hold'], ['shed', '關閉本棟非必要空調', 'toggle', 0, 'Turn off non-essential AC', 'press']],
+  outage:  [['shed', '卸載非必要負載', 'toggle', 0, 'Shed non-essential loads', 'press'], ['ess', '確認儲能接手供電', 'hold', 1, 'Confirm battery storage takes over', 'hold']],
+  offline: [['manual', '現場人工量測（光敏代班）', 'shade', 1, 'Manual on-site reading', 'shade'], ['reboot', '重新啟動感測節點', 'seq', 1, 'Restart the sensor node', 'hold']],
+  cloud:   [['ess', '儲能放電補位', 'knob', 1, 'Discharge battery storage', 'press'], ['confirm', '回報本棟雲遮程度', 'solar', 1, 'Report cloud cover', 'solar']],
+  heat:    [['setpoint', '空調溫度調高 1°C', 'knob', 0, 'Raise AC setpoint 1 °C', 'press'], ['precool', '提前預冷', 'hold', 1, 'Pre-cool early', 'hold']],
+  event:   [['light', '關閉走廊照明', 'toggle', 0, 'Turn off corridor lights', 'press'], ['shift', '錯開空調啟動', 'seq', 1, 'Stagger AC start-up', 'hold']],
 };
+// 這組實際要做的動作：沒勾「有接新零件」就用簡單動作
+const ACT = task => $u('upExtra').checked ? task[2] : task[5];
 const ALM_EN = { trip: 'Chiller trip', outage: 'Grid outage', offline: 'Node offline', cloud: 'Cloud cover', heat: 'Heat wave', event: 'Large event' };
 const TN = task => LANG_EN ? task[4] : task[1];   // 任務的顯示名稱
 const ACT_TEXT = LANG_EN
@@ -986,7 +989,7 @@ let sw = { s: null, t: 0 }, swStart = null, seq = { step: 0, t: 0 }, knob = { lo
 // 依程序操作：n = 1（第一顆）或 2（第二顆）；順序錯或超過 5 秒就從頭來
 function almSeq(n) {
   const a = almCur && alm.get(almCur.id);
-  if (!a || a.done || a.task[2] !== 'seq') return;
+  if (!a || a.done || a.act !== 'seq') return;
   const now = Date.now();
   if (n === 1) { seq = { step: 1, t: now }; return; }
   if (seq.step === 1 && now - seq.t <= SEQ_MS) { seq.step = 2; almDone(); }
@@ -1027,12 +1030,13 @@ function almAccept(id, i) {
   if (!a || a.task || (almCur && !alm.get(almCur.id)?.done)) return;
   if (upMode !== 'one') { log(T('（警報任務要用「一組認養一棟」模式）', '(alarm tasks need "One team, one building" mode)')); return; }
   a.task = ALM_TASKS[a.k][i];
+  a.act = ACT(a.task);                  // 接任務當下決定動作，做到一半改勾選也不會變
   almCur = { id };
   btn.used = btn.s === 0;               // 接任務時已經按著的不算
   darkSince = 0;
   seq = { step: 0, t: 0 };
   swStart = sw.s;                       // 撥動開關：記住現在的位置，切到另一邊才算
-  if (a.task[2] === 'knob') {
+  if (a.act === 'knob') {
     // 目標區間：隨機挑 20%～80% 之間、寬 16%，避開接任務當下旋鈕的位置
     const max = B.adcMax, now = pins[upKnobPin] ? pins[upKnobPin].value : 0;
     let c;
@@ -1041,7 +1045,7 @@ function almAccept(id, i) {
   }
   setRelay(!a.task[3]);                 // 負載先顯示「處理前」的狀態：要卸載的先轉、要啟動的先停
   almPublish(a, 'accept');
-  log(T(`🛠 接下任務：${a.t} → ${a.task[1]}（${ACT_TEXT[a.task[2]]}）`, `🛠 Task accepted: ${a.t} → ${TN(a.task)} (${ACT_TEXT[a.task[2]]})`));
+  log(T(`🛠 接下任務：${a.t} → ${a.task[1]}（${ACT_TEXT[a.act]}）`, `🛠 Task accepted: ${a.t} → ${TN(a.task)} (${ACT_TEXT[a.act]})`));
   renderAlm();
 }
 function almDone() {
@@ -1066,7 +1070,7 @@ function almTick() {
   const a = almCur && alm.get(almCur.id), now = Date.now();
   if (a && !a.done) {
     const held = btn.s === 0 && now - btn.t >= BOUNCE_MS && !btn.used;
-    const act = a.task[2];
+    const act = a.act;
     let prog = 0;
     if (act === 'press' && held) { btn.used = true; almDone(); }
     else if (act === 'hold') { prog = held ? (now - btn.t) / HOLD_MS : 0; if (prog >= 1) { btn.used = true; almDone(); } }
@@ -1111,8 +1115,8 @@ function renderAlm() {
   const busy = almCur && alm.get(almCur.id) && !alm.get(almCur.id).done;
   box.innerHTML = alm.size ? `<b>${T('任務分派', 'Task board')}</b>` + [...alm.values()].map(a => `
     <div class="alm-item ${a.lv}"><h3><span>${a.lv === 'crit' ? '🚨' : '⚠'} ${a.t}</span></h3>${
-      !a.task ? `<div class="tasks">${ALM_TASKS[a.k].map((t, i) => `<button data-id="${a.id}" data-i="${i}" ${busy ? 'disabled' : ''}>${T('接下：', 'Accept: ')}${TN(t)}　<small>${ACT_TEXT[t[2]]}</small></button>`).join('')}</div>`
-      : !a.done ? `<div class="go">${T('任務：', 'Task: ')}${TN(a.task)}<br>👉 ${ACT_TEXT[a.task[2]]}</div>${a.task[2] === 'knob' ? '<div id="almKnob"></div>' : ''}${a.task[2] !== 'press' ? '<progress id="almProg" max="1" value="0"></progress>' : ''}${demo ? `<button data-sim="1">${T('模擬完成動作', 'Simulate the action')}</button>` : ''}`
+      !a.task ? `<div class="tasks">${ALM_TASKS[a.k].map((t, i) => `<button data-id="${a.id}" data-i="${i}" ${busy ? 'disabled' : ''}>${T('接下：', 'Accept: ')}${TN(t)}　<small>${ACT_TEXT[ACT(t)]}</small></button>`).join('')}</div>`
+      : !a.done ? `<div class="go">${T('任務：', 'Task: ')}${TN(a.task)}<br>👉 ${ACT_TEXT[a.act]}</div>${a.act === 'knob' ? '<div id="almKnob"></div>' : ''}${a.act !== 'press' ? '<progress id="almProg" max="1" value="0"></progress>' : ''}${demo ? `<button data-sim="1">${T('模擬完成動作', 'Simulate the action')}</button>` : ''}`
       : `<div class="ok">${T('✓ 已完成：', '✓ Done: ')}${TN(a.task)}${T(`（LED ${a.task[3] ? '恆亮、風扇轉＝已啟動' : '熄滅、風扇停＝已卸載'}）`, ` (LED ${a.task[3] ? 'steady on, fan on = started' : 'off, fan off = shed'})`)}</div>`
     }</div>`).join('') : '';
   for (const b of box.querySelectorAll('button[data-id]')) b.onclick = () => almAccept(b.dataset.id, +b.dataset.i);
@@ -1204,7 +1208,9 @@ $u('upBld').innerHTML = UP_BLDS.map(([, n], i) => `<option>${T(`第${i + 1}組�
 $u('upLedPin').textContent = upLedPin;
 $u('upBuzPin').textContent = upBuzPin;
 $u('upRelayPin').textContent = upRelayPin;
+$u('upExtra').onchange = renderAlm;
 $u('upSolarPin').textContent = upSolarPin;
+for (const [c, v] of [['pBtn2', upBtn2Pin], ['pSw', upSwPin], ['pKnob', upKnobPin]]) for (const e of document.getElementsByClassName(c)) e.textContent = v;
 $u('upTh').max = B.adcMax; $u('upTh').value = Math.round(B.adcMax * 0.3); showTh();
 $u('upTh').oninput = showTh;
 $u('upRoom').value = new URLSearchParams(location.search).get('room') || 'class'; syncRoomUrl();
