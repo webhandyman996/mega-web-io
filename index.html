@@ -175,6 +175,7 @@ pre{background:var(--navy);color:#e9e3c9;font-family:Consolas,monospace;font-siz
         <label class="one" data-en="Action">執行</label><label class="one chk"><input type="checkbox" id="upLed" checked> <span data-en='Drive the LED on pin <span id="upLedPin"></span>'>控制 <span id="upLedPin"></span> 號腳 LED</span></label>
         <label class="one" data-en="Alarm">警報</label><label class="one chk"><input type="checkbox" id="upBuz" checked> <span data-en='Beep the buzzer on pin <span id="upBuzPin"></span> during drills'>演練時 <span id="upBuzPin"></span> 號腳蜂鳴器嗶嗶叫</span></label>
         <label class="one" data-en="Load">負載</label><label class="one chk"><input type="checkbox" id="upRelay" checked> <span data-en='Relay + fan on pin <span id="upRelayPin"></span>'><span id="upRelayPin"></span> 號腳繼電器＋風扇</span> <select id="upRelayLv"><option value="1" data-en="active HIGH">高電位觸發</option><option value="0" data-en="active LOW">低電位觸發</option></select></label>
+        <label class="one" data-en="Solar">太陽能</label><label class="one chk"><input type="checkbox" id="upSolar"> <span data-en='Solar panel on <span id="upSolarPin"></span> (three 10 kΩ divider)'>有接太陽能板（<span id="upSolarPin"></span>，三顆 10kΩ 分壓）</span></label>
         <label data-en="Channel">頻道</label><input type="text" id="upRoom" maxlength="24" value="class">
       </div>
       <div class="row"><button id="btnCal" data-en="Calibrate">校正亮度</button><button id="btnUp" class="primary" style="white-space:nowrap;flex:1" data-en="Start upload">開始上傳</button></div>
@@ -733,6 +734,17 @@ const upBtn2Pin = boardId === 'esp32' ? 5 : 24;           // 第二顆按鈕：�
 const upSwPin = boardId === 'esp32' ? 27 : 26;            // 撥動開關：中間腳接這隻腳、一邊接 GND
 const upKnobPin = boardId === 'esp32' ? 'D35' : 'A1';     // 可變電阻：兩邊接 5V（ESP32 接 3.3V）和 GND，中間腳接這隻腳
 const upRelayPin = boardId === 'esp32' ? 23 : 30;         // 繼電器模組的 IN；風扇接在繼電器的 COM／NO
+// 太陽能板（CNC133X73-5.5，開路電壓可能到 8V 左右）：三顆 10kΩ 分壓，量最下面那顆，讀到的電壓 × 3 = 太陽能板電壓
+const upSolarPin = boardId === 'esp32' ? 'D39' : 'A2', SOLAR_DIV = 3;
+let solar = { v: 0, base: 0 };                            // 目前電壓、看過最亮時的電壓（基準）
+function solarRead() {
+  const p = pins[upSolarPin];
+  solar.v = p ? +(p.value / B.adcMax * B.vref * SOLAR_DIV).toFixed(2) : 0;
+  if (solar.v > solar.base) solar.base = solar.v;
+  return solar;
+}
+// 要勾「有接太陽能板」：沒接的腳是空接，會讀到亂跳的雜訊；最亮時要超過 1V 才算數
+const solarOn = () => $u('upSolar').checked && solar.base >= 1;
 let upMode = 'one', upClients = [], upTimer = null, upCount = 0, upLedOn = null;
 // 需量反應演練：戰情室每秒發 dr/state，收到就讓 LED 閃爍；按下按鈕回 dr/ack/<名稱>
 let dr = { on: false, id: null, t: 0, acked: false, blinking: false }, drTimer = null, drBlink = false, buzOn = false, upTopicBase = '', upNameNow = '';
@@ -760,6 +772,7 @@ function calibrate() {
   if (!autoOn) { if (!send('AUTO=1')) return; autoOn = true; if (selected) renderPanel(); setTimeout(calibrate, 600); return; }
   const down = $u('upDir').value === 'down';
   for (const [k] of upTargets()) upBase[k] = pins[k].value;
+  solar.base = 0; solarRead();                // 太陽能：基準也從現在重新記
   const v = upBase[upOnePin];
   if (upMode === 'one' && v != null) { $u('upTh').value = Math.round(down ? v * 0.6 : v + (B.adcMax - v) * 0.4); showTh(); }
   upState(T('已校正：', 'Calibrated: ') + upTargets().map(([k]) => `${k}=${upBase[k]}`).join(' '));
@@ -831,7 +844,9 @@ async function startUpload() {
     const on = upClients.filter(c => c.connected);
     if (!on.length) { upState(T('連線中…（要能上網）', 'Connecting… (needs internet)')); return; }
     const b = {};
-    tg.forEach(([, id], i) => { b[id] = { v: res[i].v, s: res[i].s, on: res[i].on ? 1 : 0, ...(dim ? { dim: 1 } : {}) }; });
+    solarRead();
+    const pv = upMode === 'one' && solarOn() ? { pv: solar.v } : {};      // 有接太陽能板才送電壓
+    tg.forEach(([, id], i) => { b[id] = { v: res[i].v, s: res[i].s, on: res[i].on ? 1 : 0, ...(dim ? { dim: 1 } : {}), ...pv }; });
     const msg = JSON.stringify({ by: name + (demo ? T('(模擬)', '(demo)') : ''), b });
     on.forEach(c => c.publish(topic, msg));
     upCount++;
@@ -840,6 +855,8 @@ async function startUpload() {
       ? (dim ? T(`已上傳 ${upCount} 次：${tg[0][2]} 光敏 ${res[0].v} → 調光 ${Math.round(res[0].s * 100)}%（P${upLedPin}=${res[0].pwm}）`, `Uploaded ${upCount}×: ${tg[0][2]} light ${res[0].v} → dimming ${Math.round(res[0].s * 100)}% (P${upLedPin}=${res[0].pwm})`)
              : T(`已上傳 ${upCount} 次：${tg[0][2]} 光敏 ${res[0].v}／門檻 ${$u('upTh').value} → ${res[0].on ? '天暗，開燈' : '日光充足'}`, `Uploaded ${upCount}×: ${tg[0][2]} light ${res[0].v} / threshold ${$u('upTh').value} → ${res[0].on ? 'dark, lights on' : 'enough daylight'}`))
       : T(`已上傳 ${upCount} 次：13 棟中 ${dark} 棟${dim ? '調光過半' : '天暗開燈'}`, `Uploaded ${upCount}×: ${dark} of 13 buildings ${dim ? 'dimmed over half' : 'dark, lights on'}`)));
+    if (pv.pv != null) $u('upState').textContent += T(`｜☀ 太陽能 ${solar.v} V（最亮 ${solar.base} V，${Math.round(solar.v / solar.base * 100)}%）`,
+                                                      ` | ☀ Solar ${solar.v} V (brightest ${solar.base} V, ${Math.round(solar.v / solar.base * 100)}%)`);
   }, upMode === 'one' && $u('upAct').value === 'sw' ? 1000 : 500);
   $u('btnUp').textContent = T('停止上傳', 'Stop upload');
   for (const id of ['upName', 'upRoom', 'upBld', 'upAct']) $u(id).disabled = true;
@@ -949,7 +966,7 @@ const ALM_TASKS = {
   trip:    [['standby', '啟動備援主機 CH-2', 'seq', 1, 'Start backup chiller CH-2'], ['shed', '關閉本棟非必要空調', 'toggle', 0, 'Turn off non-essential AC']],
   outage:  [['shed', '卸載非必要負載', 'toggle', 0, 'Shed non-essential loads'], ['ess', '確認儲能接手供電', 'hold', 1, 'Confirm battery storage takes over']],
   offline: [['manual', '現場人工量測（光敏代班）', 'shade', 1, 'Manual on-site reading'], ['reboot', '重新啟動感測節點', 'seq', 1, 'Restart the sensor node']],
-  cloud:   [['ess', '儲能放電補位', 'knob', 1, 'Discharge battery storage'], ['confirm', '回報本棟雲遮程度', 'shade', 1, 'Report cloud cover']],
+  cloud:   [['ess', '儲能放電補位', 'knob', 1, 'Discharge battery storage'], ['confirm', '回報本棟雲遮程度', 'solar', 1, 'Report cloud cover']],
   heat:    [['setpoint', '空調溫度調高 1°C', 'knob', 0, 'Raise AC setpoint 1 °C'], ['precool', '提前預冷', 'hold', 1, 'Pre-cool early']],
   event:   [['light', '關閉走廊照明', 'toggle', 0, 'Turn off corridor lights'], ['shift', '錯開空調啟動', 'seq', 1, 'Stagger AC start-up']],
 };
@@ -957,9 +974,11 @@ const ALM_EN = { trip: 'Chiller trip', outage: 'Grid outage', offline: 'Node off
 const TN = task => LANG_EN ? task[4] : task[1];   // 任務的顯示名稱
 const ACT_TEXT = LANG_EN
   ? { press: `Press the button on pin ${upBtnPin} once`, hold: `Hold the button on pin ${upBtnPin} for 3 s`, shade: 'Cover the light sensor 3 s',
-      seq: `Procedure: press pin ${upBtnPin}, then pin ${upBtn2Pin} within 5 s`, toggle: `Flip the switch on pin ${upSwPin} and leave it 1 s`, knob: `Turn the knob on ${upKnobPin} into the target band and hold 2 s` }
+      seq: `Procedure: press pin ${upBtnPin}, then pin ${upBtn2Pin} within 5 s`, toggle: `Flip the switch on pin ${upSwPin} and leave it 1 s`, knob: `Turn the knob on ${upKnobPin} into the target band and hold 2 s`,
+      solar: 'Cover the solar panel until it drops below half for 3 s (no panel: cover the light sensor)' }
   : { press: `按一下 ${upBtnPin} 號腳按鈕`, hold: `按住 ${upBtnPin} 號腳按鈕 3 秒`, shade: '遮住光敏電阻 3 秒',
-      seq: `依程序：先按 ${upBtnPin} 號腳、5 秒內再按 ${upBtn2Pin} 號腳`, toggle: `把 ${upSwPin} 號腳撥動開關切到另一邊，停 1 秒`, knob: `把 ${upKnobPin} 旋鈕轉進目標區間，停 2 秒` };
+      seq: `依程序：先按 ${upBtnPin} 號腳、5 秒內再按 ${upBtn2Pin} 號腳`, toggle: `把 ${upSwPin} 號腳撥動開關切到另一邊，停 1 秒`, knob: `把 ${upKnobPin} 旋鈕轉進目標區間，停 2 秒`,
+      solar: '遮住太陽能板，電壓掉到一半以下停 3 秒（沒接太陽能板就遮光敏電阻）' };
 const HOLD_MS = 3000, BOUNCE_MS = 50, SEQ_MS = 5000, SW_MS = 1000, KNOB_MS = 2000;
 let alm = new Map(), almCur = null, almTimer = null, almLast = 0, almDark = false, almTicks = 0, almLed = null;
 let btn = { s: 1, t: 0, used: false }, darkSince = 0;    // 按鈕狀態（韌體沒有防彈跳，這裡用時間過濾）
@@ -1051,7 +1070,11 @@ function almTick() {
     let prog = 0;
     if (act === 'press' && held) { btn.used = true; almDone(); }
     else if (act === 'hold') { prog = held ? (now - btn.t) / HOLD_MS : 0; if (prog >= 1) { btn.used = true; almDone(); } }
-    else if (act === 'shade') { darkSince = almDark ? darkSince || now : 0; prog = darkSince ? (now - darkSince) / HOLD_MS : 0; if (prog >= 1) almDone(); }
+    else if (act === 'shade' || act === 'solar') {
+      // 太陽能：有接板子就看電壓掉到最亮時的一半以下；沒接就跟遮光敏一樣
+      const covered = act === 'solar' && solarOn() ? solarRead().v < solar.base * 0.5 : almDark;
+      darkSince = covered ? darkSince || now : 0; prog = darkSince ? (now - darkSince) / HOLD_MS : 0; if (prog >= 1) almDone();
+    }
     else if (act === 'seq') { if (seq.step === 1 && now - seq.t > SEQ_MS) seq = { step: 0, t: 0 }; prog = seq.step / 2; }
     else if (act === 'toggle') {
       if (swStart === null && sw.s !== null) swStart = sw.s;           // 接任務時還沒收到開關狀態
@@ -1181,6 +1204,7 @@ $u('upBld').innerHTML = UP_BLDS.map(([, n], i) => `<option>${T(`第${i + 1}組�
 $u('upLedPin').textContent = upLedPin;
 $u('upBuzPin').textContent = upBuzPin;
 $u('upRelayPin').textContent = upRelayPin;
+$u('upSolarPin').textContent = upSolarPin;
 $u('upTh').max = B.adcMax; $u('upTh').value = Math.round(B.adcMax * 0.3); showTh();
 $u('upTh').oninput = showTh;
 $u('upRoom').value = new URLSearchParams(location.search).get('room') || 'class'; syncRoomUrl();
