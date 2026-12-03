@@ -174,6 +174,7 @@ pre{background:var(--navy);color:#e9e3c9;font-family:Consolas,monospace;font-siz
         <label class="one th" data-en="Threshold">門檻</label><div class="one th"><input type="range" id="upTh" min="0" max="1023" value="300"><span id="upThVal"></span></div>
         <label class="one" data-en="Action">執行</label><label class="one chk"><input type="checkbox" id="upLed" checked> <span data-en='Drive the LED on pin <span id="upLedPin"></span>'>控制 <span id="upLedPin"></span> 號腳 LED</span></label>
         <label class="one" data-en="Alarm">警報</label><label class="one chk"><input type="checkbox" id="upBuz" checked> <span data-en='Beep the buzzer on pin <span id="upBuzPin"></span> during drills'>演練時 <span id="upBuzPin"></span> 號腳蜂鳴器嗶嗶叫</span></label>
+        <label class="one" data-en="Load">負載</label><label class="one chk"><input type="checkbox" id="upRelay" checked> <span data-en='Relay + fan on pin <span id="upRelayPin"></span>'><span id="upRelayPin"></span> 號腳繼電器＋風扇</span> <select id="upRelayLv"><option value="1" data-en="active HIGH">高電位觸發</option><option value="0" data-en="active LOW">低電位觸發</option></select></label>
         <label data-en="Channel">頻道</label><input type="text" id="upRoom" maxlength="24" value="class">
       </div>
       <div class="row"><button id="btnCal" data-en="Calibrate">校正亮度</button><button id="btnUp" class="primary" style="white-space:nowrap;flex:1" data-en="Start upload">開始上傳</button></div>
@@ -551,7 +552,10 @@ function onLine(s) {
     if (+m[1] === upBtnPin) {
       almBtn(+m[2]);                                         // 警報任務：記錄按下／放開的時間
       if (m[2] === '0' && drPress()) btn.used = true;        // 演練中按下按鈕（按下是 LOW），被需量反應用掉就不算警報任務
+      if (m[2] === '0') almSeq(1);                           // 依程序操作：第 1 步
     }
+    if (+m[1] === upBtn2Pin && m[2] === '0') almSeq(2);      // 依程序操作：第 2 步
+    if (+m[1] === upSwPin && +m[2] !== sw.s) { sw.s = +m[2]; sw.t = Date.now(); }   // 撥動開關換位置
   } else if (s.startsWith('A:')) {
     // A:512,13,...：類比值，用逗號拆開後填到各腳
     s.slice(2).split(',').forEach((v, i) => {
@@ -724,6 +728,11 @@ const upOnePin = boardId === 'esp32' ? 'D34' : 'A0';      // 講義的光敏電�
 const upLedPin = boardId === 'esp32' ? 18 : 9;            // 講義的 LED 接腳
 const upBtnPin = boardId === 'esp32' ? 4 : 22;            // 講義的按鈕接腳
 const upBuzPin = boardId === 'esp32' ? 19 : 8;            // 蜂鳴器：+ 接這隻腳、− 接 GND（用 PWM 方波發聲，有源、無源都會響）
+// 12/4 硬體擴充：第二顆按鈕（依程序操作）、撥動開關（切換狀態）、可變電阻（精準調整）、繼電器＋風扇（真的負載）
+const upBtn2Pin = boardId === 'esp32' ? 5 : 24;           // 第二顆按鈕：一腳接這隻腳、一腳接 GND（內建上拉，按下是 LOW）
+const upSwPin = boardId === 'esp32' ? 27 : 26;            // 撥動開關：中間腳接這隻腳、一邊接 GND
+const upKnobPin = boardId === 'esp32' ? 'D35' : 'A1';     // 可變電阻：兩邊接 5V（ESP32 接 3.3V）和 GND，中間腳接這隻腳
+const upRelayPin = boardId === 'esp32' ? 23 : 30;         // 繼電器模組的 IN；風扇接在繼電器的 COM／NO
 let upMode = 'one', upClients = [], upTimer = null, upCount = 0, upLedOn = null;
 // 需量反應演練：戰情室每秒發 dr/state，收到就讓 LED 閃爍；按下按鈕回 dr/ack/<名稱>
 let dr = { on: false, id: null, t: 0, acked: false, blinking: false }, drTimer = null, drBlink = false, buzOn = false, upTopicBase = '', upNameNow = '';
@@ -796,7 +805,7 @@ async function startUpload() {
     c.on('message', (t, buf) => t.endsWith('/alarm/state') ? onAlarmState(buf.toString()) : onDrState(buf.toString()));
   });
   alm = new Map(); almCur = null; bgClear(almTimer); almTimer = bgInterval(almTick, 100); renderAlm();
-  if (upMode === 'one') { send('I' + upBtnPin); const bp = pins['D' + upBtnPin]; if (bp) { bp.mode = 'in'; paint(bp); } }
+  if (upMode === 'one') watchInputs();
   dr = { on: false, id: null, t: 0, acked: false, blinking: false };
   bgClear(drTimer); drTimer = bgInterval(drTick, 300);
   upCount = 0; upLedOn = null;
@@ -841,6 +850,7 @@ function stopUpload() {
   bgClear(upTimer); upTimer = null;
   bgClear(drTimer); drTimer = null; setBuz(false); dr = { on: false, id: null, t: 0, acked: false, blinking: false }; $u('drRow').hidden = true;
   bgClear(almTimer); almTimer = null; alm = new Map(); almCur = null; renderAlm();
+  setRelay(false); relayOn = null;
   upClients.forEach(c => c.end(true)); upClients = [];
   $u('btnUp').textContent = T('開始上傳', 'Start upload');
   for (const id of ['upName', 'upRoom', 'upBld', 'upAct']) $u(id).disabled = false;
@@ -868,7 +878,25 @@ function boardRebooted() {
   log(T('⚠ 板子剛剛自己重新開機，已重新設定按鈕與光敏回報。常重複發生：檢查 USB 線、蜂鳴器是不是直接接在腳位上', '⚠ The board just restarted by itself; button and light-sensor reporting are set up again. If this keeps happening, check the USB cable and whether the buzzer is wired straight to the pin'));
   buzOn = null; upLedOn = null; almLed = null;          // 板子上的實際狀態不明，下次一定重送
   send('AUTO=1');
-  if (upMode === 'one') send('I' + upBtnPin);
+  if (upMode === 'one') watchInputs();
+  if (relayOn !== null) { const r = relayOn; relayOn = null; setRelay(r); }   // 繼電器回到重開機前的狀態
+}
+// 監看三個輸入：按鈕、第二顆按鈕、撥動開關（I 指令：內建上拉，狀態改變時板子回報 D腳:0/1）
+function watchInputs() {
+  for (const n of [upBtnPin, upBtn2Pin, upSwPin]) {
+    send('I' + n);
+    const p = pins['D' + n]; if (p) { p.mode = 'in'; paint(p); }
+  }
+}
+// 繼電器＋風扇：on = 負載運轉；模組有高電位觸發、低電位觸發兩種
+let relayOn = null;
+function setRelay(on) {
+  if (on === relayOn) return;
+  relayOn = on;
+  if (on === null || !$u('upRelay').checked) return;
+  const v = (on ? 1 : 0) ^ ($u('upRelayLv').value === '0' ? 1 : 0);
+  const p = pins['D' + upRelayPin];
+  if (send(`D${upRelayPin}=${v}`) && p) { p.mode = 'out'; p.value = v; paint(p); }
 }
 // 蜂鳴器：P 指令送 50% 方波＝響，0＝停（不寫進通訊紀錄，免得洗版）
 function setBuz(on) {
@@ -913,23 +941,38 @@ function drPress() {
 }
 
 // ---------- 警報應變：戰情室每秒發 alarm/state，學生在這裡自己接任務，再用 Arduino 完成對應動作 ----------
-// 任務：[代號, 名稱, 動作, 完成後 LED（1 = 恆亮代表啟動、0 = 熄滅代表卸載）, 英文名稱]
-// 名稱（中文）會送到戰情室，英文名稱只在 ?lang=en 時顯示
+// 任務：[代號, 名稱, 動作, 完成後 LED 與負載（1 = 啟動、0 = 卸載）, 英文名稱]
+// 名稱（中文）會送到戰情室，英文名稱只在 ?lang=en 時顯示；代號與名稱不要改，戰情室和手機頁靠它們對照
+// 動作：press 按一下、hold 按住 3 秒、shade 遮光 3 秒、
+//       seq 依程序（先按第一顆、5 秒內再按第二顆）、toggle 撥動開關換位置、knob 可變電阻轉到目標區間停 2 秒
 const ALM_TASKS = {
-  trip:    [['standby', '啟動備援主機 CH-2', 'hold', 1, 'Start backup chiller CH-2'], ['shed', '關閉本棟非必要空調', 'press', 0, 'Turn off non-essential AC']],
-  outage:  [['shed', '卸載非必要負載', 'press', 0, 'Shed non-essential loads'], ['ess', '確認儲能接手供電', 'hold', 1, 'Confirm battery storage takes over']],
-  offline: [['manual', '現場人工量測（光敏代班）', 'shade', 1, 'Manual on-site reading'], ['reboot', '重新啟動感測節點', 'hold', 1, 'Restart the sensor node']],
-  cloud:   [['ess', '儲能放電補位', 'press', 1, 'Discharge battery storage'], ['confirm', '回報本棟雲遮程度', 'shade', 1, 'Report cloud cover']],
-  heat:    [['setpoint', '空調溫度調高 1°C', 'press', 0, 'Raise AC setpoint 1 °C'], ['precool', '提前預冷', 'hold', 1, 'Pre-cool early']],
-  event:   [['light', '關閉走廊照明', 'press', 0, 'Turn off corridor lights'], ['shift', '錯開空調啟動', 'hold', 1, 'Stagger AC start-up']],
+  trip:    [['standby', '啟動備援主機 CH-2', 'seq', 1, 'Start backup chiller CH-2'], ['shed', '關閉本棟非必要空調', 'toggle', 0, 'Turn off non-essential AC']],
+  outage:  [['shed', '卸載非必要負載', 'toggle', 0, 'Shed non-essential loads'], ['ess', '確認儲能接手供電', 'hold', 1, 'Confirm battery storage takes over']],
+  offline: [['manual', '現場人工量測（光敏代班）', 'shade', 1, 'Manual on-site reading'], ['reboot', '重新啟動感測節點', 'seq', 1, 'Restart the sensor node']],
+  cloud:   [['ess', '儲能放電補位', 'knob', 1, 'Discharge battery storage'], ['confirm', '回報本棟雲遮程度', 'shade', 1, 'Report cloud cover']],
+  heat:    [['setpoint', '空調溫度調高 1°C', 'knob', 0, 'Raise AC setpoint 1 °C'], ['precool', '提前預冷', 'hold', 1, 'Pre-cool early']],
+  event:   [['light', '關閉走廊照明', 'toggle', 0, 'Turn off corridor lights'], ['shift', '錯開空調啟動', 'seq', 1, 'Stagger AC start-up']],
 };
 const ALM_EN = { trip: 'Chiller trip', outage: 'Grid outage', offline: 'Node offline', cloud: 'Cloud cover', heat: 'Heat wave', event: 'Large event' };
 const TN = task => LANG_EN ? task[4] : task[1];   // 任務的顯示名稱
-const ACT_TEXT = LANG_EN ? { press: 'Press the button once', hold: 'Hold the button 3 s', shade: 'Cover the light sensor 3 s' }
-                         : { press: '按一下按鈕', hold: '按住按鈕 3 秒', shade: '遮住光敏電阻 3 秒' };
-const HOLD_MS = 3000, BOUNCE_MS = 50;
+const ACT_TEXT = LANG_EN
+  ? { press: `Press the button on pin ${upBtnPin} once`, hold: `Hold the button on pin ${upBtnPin} for 3 s`, shade: 'Cover the light sensor 3 s',
+      seq: `Procedure: press pin ${upBtnPin}, then pin ${upBtn2Pin} within 5 s`, toggle: `Flip the switch on pin ${upSwPin} and leave it 1 s`, knob: `Turn the knob on ${upKnobPin} into the target band and hold 2 s` }
+  : { press: `按一下 ${upBtnPin} 號腳按鈕`, hold: `按住 ${upBtnPin} 號腳按鈕 3 秒`, shade: '遮住光敏電阻 3 秒',
+      seq: `依程序：先按 ${upBtnPin} 號腳、5 秒內再按 ${upBtn2Pin} 號腳`, toggle: `把 ${upSwPin} 號腳撥動開關切到另一邊，停 1 秒`, knob: `把 ${upKnobPin} 旋鈕轉進目標區間，停 2 秒` };
+const HOLD_MS = 3000, BOUNCE_MS = 50, SEQ_MS = 5000, SW_MS = 1000, KNOB_MS = 2000;
 let alm = new Map(), almCur = null, almTimer = null, almLast = 0, almDark = false, almTicks = 0, almLed = null;
 let btn = { s: 1, t: 0, used: false }, darkSince = 0;    // 按鈕狀態（韌體沒有防彈跳，這裡用時間過濾）
+let sw = { s: null, t: 0 }, swStart = null, seq = { step: 0, t: 0 }, knob = { lo: 0, hi: 0, since: 0 };
+// 依程序操作：n = 1（第一顆）或 2（第二顆）；順序錯或超過 5 秒就從頭來
+function almSeq(n) {
+  const a = almCur && alm.get(almCur.id);
+  if (!a || a.done || a.task[2] !== 'seq') return;
+  const now = Date.now();
+  if (n === 1) { seq = { step: 1, t: now }; return; }
+  if (seq.step === 1 && now - seq.t <= SEQ_MS) { seq.step = 2; almDone(); }
+  else { seq = { step: 0, t: 0 }; log(T(`✗ 順序不對：要先按 ${upBtnPin} 號腳，5 秒內再按 ${upBtn2Pin} 號腳`, `✗ Wrong order: press pin ${upBtnPin} first, then pin ${upBtn2Pin} within 5 s`)); }
+}
 
 function onAlarmState(raw) {
   let d;
@@ -953,7 +996,7 @@ function almEnd(id) {
   alm.delete(id);
   if (almCur && almCur.id === id) almCur = null;
   if (a) log(T(`警報結束：${a.t}`, `Alarm over: ${a.t}`));
-  if (!alm.size) { setBuz(false); almLed = null; upLedOn = null; }   // upLedOn = null：照明控制重新接手 LED
+  if (!alm.size) { setBuz(false); setRelay(false); almLed = null; upLedOn = null; }   // upLedOn = null：照明控制重新接手 LED
 }
 function almPublish(a, step) {
   const msg = JSON.stringify({ by: upNameNow + (demo ? '(模擬)' : ''), id: a.id, k: a.k, task: a.task[0], label: a.task[1], step });
@@ -968,6 +1011,16 @@ function almAccept(id, i) {
   almCur = { id };
   btn.used = btn.s === 0;               // 接任務時已經按著的不算
   darkSince = 0;
+  seq = { step: 0, t: 0 };
+  swStart = sw.s;                       // 撥動開關：記住現在的位置，切到另一邊才算
+  if (a.task[2] === 'knob') {
+    // 目標區間：隨機挑 20%～80% 之間、寬 16%，避開接任務當下旋鈕的位置
+    const max = B.adcMax, now = pins[upKnobPin] ? pins[upKnobPin].value : 0;
+    let c;
+    do { c = max * (0.2 + Math.random() * 0.6); } while (Math.abs(c - now) < max * 0.2);
+    knob = { lo: Math.round(c - max * 0.08), hi: Math.round(c + max * 0.08), since: 0 };
+  }
+  setRelay(!a.task[3]);                 // 負載先顯示「處理前」的狀態：要卸載的先轉、要啟動的先停
   almPublish(a, 'accept');
   log(T(`🛠 接下任務：${a.t} → ${a.task[1]}（${ACT_TEXT[a.task[2]]}）`, `🛠 Task accepted: ${a.t} → ${TN(a.task)} (${ACT_TEXT[a.task[2]]})`));
   renderAlm();
@@ -976,6 +1029,7 @@ function almDone() {
   const a = almCur && alm.get(almCur.id);
   if (!a || a.done) return;
   a.done = true;
+  setRelay(!!a.task[3]);                // 真的負載：啟動 → 風扇轉，卸載 → 風扇停
   almPublish(a, 'done');
   log(T(`✓ 任務完成：${a.task[1]}，已回報戰情室`, `✓ Task done: ${TN(a.task)}, reported to the Energy Center`));
   renderAlm();
@@ -998,6 +1052,20 @@ function almTick() {
     if (act === 'press' && held) { btn.used = true; almDone(); }
     else if (act === 'hold') { prog = held ? (now - btn.t) / HOLD_MS : 0; if (prog >= 1) { btn.used = true; almDone(); } }
     else if (act === 'shade') { darkSince = almDark ? darkSince || now : 0; prog = darkSince ? (now - darkSince) / HOLD_MS : 0; if (prog >= 1) almDone(); }
+    else if (act === 'seq') { if (seq.step === 1 && now - seq.t > SEQ_MS) seq = { step: 0, t: 0 }; prog = seq.step / 2; }
+    else if (act === 'toggle') {
+      if (swStart === null && sw.s !== null) swStart = sw.s;           // 接任務時還沒收到開關狀態
+      prog = sw.s !== null && sw.s !== swStart ? (now - sw.t) / SW_MS : 0;
+      if (prog >= 1) almDone();
+    } else if (act === 'knob') {
+      const v = pins[upKnobPin] ? pins[upKnobPin].value : 0, inBand = v >= knob.lo && v <= knob.hi;
+      knob.since = inBand ? knob.since || now : 0;
+      prog = knob.since ? (now - knob.since) / KNOB_MS : 0;
+      const kv = document.getElementById('almKnob');
+      if (kv) kv.textContent = T(`目前 ${v}　目標 ${knob.lo}～${knob.hi}　${inBand ? '✓ 在區間內，穩住' : v < knob.lo ? '↻ 往大的方向轉' : '↺ 往小的方向轉'}`,
+                                 `Now ${v}   target ${knob.lo}–${knob.hi}   ${inBand ? '✓ in band, hold steady' : v < knob.lo ? '↻ turn up' : '↺ turn down'}`);
+      if (prog >= 1) almDone();
+    }
     const bar = document.getElementById('almProg');
     if (bar) bar.value = Math.min(1, prog);
   }
@@ -1021,8 +1089,8 @@ function renderAlm() {
   box.innerHTML = alm.size ? `<b>${T('任務分派', 'Task board')}</b>` + [...alm.values()].map(a => `
     <div class="alm-item ${a.lv}"><h3><span>${a.lv === 'crit' ? '🚨' : '⚠'} ${a.t}</span></h3>${
       !a.task ? `<div class="tasks">${ALM_TASKS[a.k].map((t, i) => `<button data-id="${a.id}" data-i="${i}" ${busy ? 'disabled' : ''}>${T('接下：', 'Accept: ')}${TN(t)}　<small>${ACT_TEXT[t[2]]}</small></button>`).join('')}</div>`
-      : !a.done ? `<div class="go">${T('任務：', 'Task: ')}${TN(a.task)}<br>👉 ${LANG_EN ? ACT_TEXT[a.task[2]].replace('button', 'button on pin ' + upBtnPin) : ACT_TEXT[a.task[2]].replace('按鈕', ' ' + upBtnPin + ' 號腳按鈕')}</div>${a.task[2] !== 'press' ? '<progress id="almProg" max="1" value="0"></progress>' : ''}${demo ? `<button data-sim="1">${T('模擬完成動作', 'Simulate the action')}</button>` : ''}`
-      : `<div class="ok">${T('✓ 已完成：', '✓ Done: ')}${TN(a.task)}${T(`（LED ${a.task[3] ? '恆亮＝已啟動' : '熄滅＝已卸載'}）`, ` (LED ${a.task[3] ? 'steady on = started' : 'off = shed'})`)}</div>`
+      : !a.done ? `<div class="go">${T('任務：', 'Task: ')}${TN(a.task)}<br>👉 ${ACT_TEXT[a.task[2]]}</div>${a.task[2] === 'knob' ? '<div id="almKnob"></div>' : ''}${a.task[2] !== 'press' ? '<progress id="almProg" max="1" value="0"></progress>' : ''}${demo ? `<button data-sim="1">${T('模擬完成動作', 'Simulate the action')}</button>` : ''}`
+      : `<div class="ok">${T('✓ 已完成：', '✓ Done: ')}${TN(a.task)}${T(`（LED ${a.task[3] ? '恆亮、風扇轉＝已啟動' : '熄滅、風扇停＝已卸載'}）`, ` (LED ${a.task[3] ? 'steady on, fan on = started' : 'off, fan off = shed'})`)}</div>`
     }</div>`).join('') : '';
   for (const b of box.querySelectorAll('button[data-id]')) b.onclick = () => almAccept(b.dataset.id, +b.dataset.i);
   for (const b of box.querySelectorAll('button[data-sim]')) b.onclick = almDone;
@@ -1112,6 +1180,7 @@ document.getElementById('btnClearCode').onclick = () => {
 $u('upBld').innerHTML = UP_BLDS.map(([, n], i) => `<option>${T(`第${i + 1}組　${n}`, `Team ${i + 1} · ${n}`)}</option>`).join('');
 $u('upLedPin').textContent = upLedPin;
 $u('upBuzPin').textContent = upBuzPin;
+$u('upRelayPin').textContent = upRelayPin;
 $u('upTh').max = B.adcMax; $u('upTh').value = Math.round(B.adcMax * 0.3); showTh();
 $u('upTh').oninput = showTh;
 $u('upRoom').value = new URLSearchParams(location.search).get('room') || 'class'; syncRoomUrl();
